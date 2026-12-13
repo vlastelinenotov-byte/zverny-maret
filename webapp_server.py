@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl
@@ -314,6 +316,126 @@ def create_web_app(
         cancelled = await db.cancel_order(order_id, "canceled")
         return web.json_response({"ok": True, "cancelled": cancelled})
 
+    async def _agent_token() -> str:
+        return config.agent_token or (await db.get_setting("agent_token", "")).strip()
+
+    async def _agent_authorized(request: web.Request) -> bool:
+        expected = await _agent_token()
+        provided = request.headers.get("X-Agent-Token", "").strip()
+        if not expected or not provided:
+            return False
+        return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+    async def handle_agent_health(_request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "service": "yandex-check-agent", "checker": "1.2.0"})
+
+    async def handle_agent_ping(request: web.Request) -> web.Response:
+        if not await _agent_authorized(request):
+            return web.json_response({"ok": False, "error": "bad token"}, status=403)
+        status = await db.get_agent_status()
+        return web.json_response(
+            {
+                "ok": True,
+                "server_time": int(time.time()),
+                "agent": {
+                    "online": bool(status.get("online")),
+                    "agent_id": status.get("agent_id", ""),
+                    "checks": status.get("checks", 0),
+                    "captcha": status.get("captcha", 0),
+                },
+            }
+        )
+
+    async def handle_agent_poll(request: web.Request) -> web.Response:
+        """Long-poll: агент забирает задачу проверки ссылки."""
+        if not await _agent_authorized(request):
+            return web.json_response({"ok": False, "error": "bad token"}, status=403)
+
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+
+        agent_id = str(body.get("agent_id") or "agent").strip()[:64] or "agent"
+        hostname = str(body.get("hostname") or "").strip()[:128]
+        version = str(body.get("version") or "").strip()[:32]
+        try:
+            wait = float(body.get("wait_seconds") or 15)
+        except (TypeError, ValueError):
+            wait = 15.0
+        wait = max(1.0, min(wait, 25.0))
+
+        await db.touch_agent(
+            agent_id,
+            hostname=hostname,
+            version=version,
+            info={"user_agent": request.headers.get("User-Agent", "")[:200]},
+        )
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        last_touch = loop.time()
+        task = await db.claim_check_task(agent_id)
+
+        while task is None and loop.time() < deadline:
+            await asyncio.sleep(0.25)
+            if loop.time() - last_touch >= 5:
+                await db.touch_agent(agent_id, hostname=hostname, version=version)
+                last_touch = loop.time()
+            task = await db.claim_check_task(agent_id)
+
+        if task is None:
+            return web.json_response({"ok": True, "task": None, "poll_after": 1})
+
+        logger.info("Agent %s picked task #%s (%s)", agent_id, task["id"], task.get("pet_slug"))
+        return web.json_response(
+            {
+                "ok": True,
+                "task": {
+                    "id": int(task["id"]),
+                    "url": task["url"],
+                    "pet_slug": task.get("pet_slug", ""),
+                    "pet_name": task.get("pet_name", ""),
+                    "cookie": task.get("cookie", ""),
+                    "expires_at": int(task.get("expires_at") or 0),
+                },
+            }
+        )
+
+    async def handle_agent_result(request: web.Request) -> web.Response:
+        """Агент возвращает результат проверки."""
+        if not await _agent_authorized(request):
+            return web.json_response({"ok": False, "error": "bad token"}, status=403)
+
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("body must be object")
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+
+        agent_id = str(body.get("agent_id") or "agent").strip()[:64] or "agent"
+        try:
+            task_id = int(body.get("task_id") or 0)
+        except (TypeError, ValueError):
+            task_id = 0
+        result = body.get("result")
+        if task_id <= 0 or not isinstance(result, dict):
+            return web.json_response({"ok": False, "error": "task_id/result required"}, status=400)
+
+        accepted = await db.complete_check_task(task_id, agent_id, result)
+        await db.touch_agent(agent_id)
+        logger.info(
+            "Agent %s result task #%s -> %s (%s)",
+            agent_id,
+            task_id,
+            result.get("status"),
+            result.get("invitee_status", ""),
+        )
+        return web.json_response({"ok": True, "accepted": bool(accepted)})
+
     async def handle_platega_webhook(request: web.Request) -> web.Response:
         """Официальный Webhook Platega (POST /webhook/platega)."""
         if not platega.is_configured:
@@ -355,5 +477,11 @@ def create_web_app(
     app.router.add_get("/api/order/{order_id:\\d+}", handle_order_status)
     app.router.add_post("/api/order/{order_id:\\d+}/cancel", handle_cancel_order)
     app.router.add_post("/webhook/platega", handle_platega_webhook)
+
+    # API домашнего агента проверки ссылок (российский IP + куки Яндекса)
+    app.router.add_get("/api/agent/health", handle_agent_health)
+    app.router.add_get("/api/agent/ping", handle_agent_ping)
+    app.router.add_post("/api/agent/poll", handle_agent_poll)
+    app.router.add_post("/api/agent/result", handle_agent_result)
 
     return app

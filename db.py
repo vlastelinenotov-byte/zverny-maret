@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import os
+import secrets
 import time
 import uuid
 from pathlib import Path
@@ -104,6 +108,37 @@ class Database:
                 ON orders(status);
             CREATE INDEX IF NOT EXISTS idx_order_items_order
                 ON order_items(order_id);
+
+            -- Очередь задач проверки ссылок для домашнего агента (RU IP + куки Яндекса).
+            CREATE TABLE IF NOT EXISTS yandex_check_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL,
+                pet_slug TEXT NOT NULL DEFAULT '',
+                pet_name TEXT NOT NULL DEFAULT '',
+                cookie TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                agent_id TEXT,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                picked_at INTEGER,
+                finished_at INTEGER,
+                result_json TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_yct_status
+                ON yandex_check_tasks(status, expires_at);
+
+            -- Известные агенты (последняя связь, счётчики).
+            CREATE TABLE IF NOT EXISTS yandex_agents (
+                agent_id TEXT PRIMARY KEY,
+                hostname TEXT NOT NULL DEFAULT '',
+                version TEXT NOT NULL DEFAULT '',
+                last_seen INTEGER NOT NULL,
+                last_task_at INTEGER,
+                checks INTEGER NOT NULL DEFAULT 0,
+                captcha INTEGER NOT NULL DEFAULT 0,
+                info_json TEXT
+            );
             """
         )
         await self.conn.commit()
@@ -136,6 +171,8 @@ class Database:
             "sub_check_enabled": "1",
             "link_check_enabled": "1",
             "link_check_strict": "0",
+            "link_check_mode": "agent",
+            "agent_token": os.getenv("AGENT_TOKEN", "").strip() or secrets.token_hex(16),
             "skip_check_slugs": "dzenni,nudls",
             "yandex_cookie": "",
             "support_contact": "@zverysupport",
@@ -168,6 +205,201 @@ class Database:
     async def get_bool_setting(self, key: str, default: bool = False) -> bool:
         val = await self.get_setting(key, "1" if default else "0")
         return val.strip().lower() in {"1", "true", "yes", "on"}
+
+    # ---------- Yandex check agent (домашний агент с российским IP) ----------
+
+    async def create_check_task(
+        self,
+        url: str,
+        pet_slug: str,
+        pet_name: str,
+        cookie: str,
+        ttl_seconds: int = 60,
+    ) -> int:
+        """Ставит задачу проверки ссылки в очередь для домашнего агента."""
+        now = int(time.time())
+        await self.cleanup_check_tasks()
+        cur = await self.conn.execute(
+            """
+            INSERT INTO yandex_check_tasks
+                (url, pet_slug, pet_name, cookie, status, created_at, expires_at)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (url, pet_slug, pet_name, cookie, now, now + max(5, int(ttl_seconds))),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid or 0)
+
+    async def claim_check_task(self, agent_id: str) -> dict[str, Any] | None:
+        """Атомарно забирает одну ожидающую задачу для агента.
+
+        Один UPDATE ... WHERE id = (подзапрос) — без явных транзакций, чтобы не
+        конфликтовать с другими операциями на общем соединении aiosqlite.
+        """
+        now = int(time.time())
+        cur = await self.conn.execute(
+            """
+            UPDATE yandex_check_tasks
+            SET status = 'running', agent_id = ?, picked_at = ?
+            WHERE id = (
+                SELECT id FROM yandex_check_tasks
+                WHERE status = 'pending' AND expires_at > ?
+                ORDER BY id ASC
+                LIMIT 1
+            )
+            """,
+            (agent_id, now, now),
+        )
+        await self.conn.commit()
+        if cur.rowcount == 0:
+            return None
+
+        async with self.conn.execute(
+            """
+            SELECT * FROM yandex_check_tasks
+            WHERE agent_id = ? AND status = 'running' AND picked_at = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (agent_id, now),
+        ) as select_cur:
+            row = await select_cur.fetchone()
+        return dict(row) if row else None
+
+    async def complete_check_task(self, task_id: int, agent_id: str, result: dict[str, Any]) -> bool:
+        now = int(time.time())
+        status = str(result.get("status") or "unknown")
+        cur = await self.conn.execute(
+            """
+            UPDATE yandex_check_tasks
+            SET status = 'done', agent_id = ?, finished_at = ?, result_json = ?
+            WHERE id = ? AND status IN ('pending', 'running')
+            """,
+            (agent_id, now, json.dumps(result, ensure_ascii=False), int(task_id)),
+        )
+        await self.conn.execute(
+            """
+            UPDATE yandex_agents
+            SET checks = checks + 1,
+                captcha = captcha + ?,
+                last_task_at = ?,
+                last_seen = ?
+            WHERE agent_id = ?
+            """,
+            (1 if status == "captcha_auth" else 0, now, now, agent_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def wait_check_result(
+        self,
+        task_id: int,
+        timeout: float = 15.0,
+        poll_interval: float = 0.15,
+    ) -> dict[str, Any] | None:
+        """Ждёт, пока агент вернёт результат проверки. None — таймаут/задача истекла."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.5, timeout)
+        while True:
+            async with self.conn.execute(
+                "SELECT status, result_json, expires_at FROM yandex_check_tasks WHERE id = ?",
+                (int(task_id),),
+            ) as cur:
+                row = await cur.fetchone()
+
+            if row is None:
+                return None
+            if row["status"] == "done" and row["result_json"]:
+                try:
+                    parsed = json.loads(row["result_json"])
+                    if isinstance(parsed, dict):
+                        return parsed
+                except (TypeError, ValueError):
+                    return None
+            if row["status"] == "expired":
+                return None
+            if row["status"] in {"pending", "running"} and int(row["expires_at"] or 0) < int(time.time()):
+                return None
+
+            if loop.time() >= deadline:
+                return None
+            await asyncio.sleep(poll_interval)
+
+    async def cleanup_check_tasks(self, keep_seconds: int = 3600) -> None:
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            UPDATE yandex_check_tasks
+            SET status = 'expired'
+            WHERE status IN ('pending', 'running') AND expires_at < ?
+            """,
+            (now,),
+        )
+        await self.conn.execute(
+            """
+            DELETE FROM yandex_check_tasks
+            WHERE status IN ('done', 'expired') AND created_at < ?
+            """,
+            (now - max(300, int(keep_seconds)),),
+        )
+        await self.conn.commit()
+
+    async def touch_agent(
+        self,
+        agent_id: str,
+        hostname: str = "",
+        version: str = "",
+        info: dict[str, Any] | None = None,
+    ) -> None:
+        """Отмечает активность агента (heartbeat)."""
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO yandex_agents (agent_id, hostname, version, last_seen, info_json)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(agent_id) DO UPDATE SET
+                hostname = excluded.hostname,
+                version = excluded.version,
+                last_seen = excluded.last_seen,
+                info_json = COALESCE(excluded.info_json, yandex_agents.info_json)
+            """,
+            (
+                agent_id,
+                hostname[:128],
+                version[:32],
+                now,
+                json.dumps(info, ensure_ascii=False) if info else None,
+            ),
+        )
+        await self.conn.commit()
+
+    async def get_agent_status(self, online_window: int = 50) -> dict[str, Any]:
+        """Возвращает статус последнего известного агента."""
+        async with self.conn.execute(
+            "SELECT * FROM yandex_agents ORDER BY last_seen DESC LIMIT 1"
+        ) as cur:
+            row = await cur.fetchone()
+
+        now = int(time.time())
+        if not row:
+            return {
+                "online": False,
+                "agent_id": "",
+                "hostname": "",
+                "version": "",
+                "last_seen": 0,
+                "seconds_ago": None,
+                "checks": 0,
+                "captcha": 0,
+            }
+
+        data = dict(row)
+        last_seen = int(data.get("last_seen") or 0)
+        data["online"] = (now - last_seen) <= online_window
+        data["seconds_ago"] = max(0, now - last_seen)
+        data["checks"] = int(data.get("checks") or 0)
+        data["captcha"] = int(data.get("captcha") or 0)
+        return data
 
     # ---------- Pets & Catalog ----------
 

@@ -6,14 +6,19 @@ import logging
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import aiohttp
 
 from config import YANDEX_PET_IDS
 
+if TYPE_CHECKING:  # pragma: no cover
+    from db import Database
+
 logger = logging.getLogger(__name__)
+
+CHECKER_VERSION = "1.2.0"
 
 
 class CheckStatus(str, Enum):
@@ -33,9 +38,22 @@ class LinkCheckResult:
     detected_pet_id: str = ""
     invitee_status: str = ""
 
+    def as_dict(self, *, agent_id: str = "", elapsed_ms: int = 0) -> dict[str, Any]:
+        return {
+            "status": self.status.value,
+            "detail": self.detail,
+            "final_url": self.final_url,
+            "detected_pet_id": self.detected_pet_id,
+            "invitee_status": self.invitee_status,
+            "agent_id": agent_id,
+            "elapsed_ms": int(elapsed_ms),
+            "checker_version": CHECKER_VERSION,
+        }
+
 
 INVALID_STATUSES = {
     "PET_INVITEE_STATUS_ALREADY_CLAIMED",
+    "PET_INVITEE_STATUS_ALREADY_TAKEN",
     "PET_INVITEE_STATUS_CLAIMED",
     "PET_INVITEE_STATUS_EXPIRED",
     "PET_INVITEE_STATUS_NOT_FOUND",
@@ -55,12 +73,17 @@ INVALID_MARKERS = (
     "не удалось найти подарок",
 )
 
-CAPTCHA_MARKERS = (
+CAPTCHA_URL_MARKERS = (
     "showcaptcha",
     "smartcaptcha",
+    "/captcha",
+    "passport.yandex.ru/auth",
+)
+
+CAPTCHA_TEXT_MARKERS = (
     "вы не робот",
     "подтвердите, что запросы отправляли вы",
-    "passport.yandex.ru/auth",
+    "showcaptcha",
 )
 
 ALLOWED_HOSTS = ("market.yandex.ru", "m.market.yandex.ru", "ya.cc", "yandex.ru")
@@ -73,6 +96,21 @@ POPUP_RE = re.compile(
 
 INVITEE_RE = re.compile(r'inviteeStatus(?:&quot;|")?\s*:\s*(?:&quot;|")([A-Z0-9_]+)(?:&quot;|")')
 PET_ID_RE = re.compile(r'petId(?:&quot;|")?\s*:\s*(?:&quot;|")(wheel_pets_[a-z0-9_]+)(?:&quot;|")')
+
+# Современная разметка: SSR-скрипт с объектом petInviteeInfo
+INVITEE_INFO_RE = re.compile(
+    r'"petInviteeInfo"\s*:\s*\{\s*"status"\s*:\s*"([A-Z0-9_]+)"\s*,\s*"petId"\s*:\s*"([A-Za-z0-9_]+)"'
+)
+
+
+def normalize_cookie_header(raw: str) -> str:
+    """Приводит вставленную из браузера строку к виду, пригодному для заголовка Cookie."""
+    text = (raw or "").strip()
+    if text.lower().startswith("cookie:"):
+        text = text[7:]
+    # Убираем переносы строк и лишние пробелы, но НЕ трогаем значения кук.
+    text = " ".join(text.split())
+    return text.strip().strip(";").strip()
 
 
 def _extract_popup_data(raw_html: str) -> dict[str, Any]:
@@ -87,12 +125,22 @@ def _extract_popup_data(raw_html: str) -> dict[str, Any]:
             pass
 
     result: dict[str, Any] = {}
-    im = INVITEE_RE.search(raw_html)
+
+    im = INVITEE_INFO_RE.search(raw_html)
     if im:
         result["inviteeStatus"] = im.group(1)
-    pm = PET_ID_RE.search(raw_html)
-    if pm:
-        result["petId"] = pm.group(1)
+        result["petId"] = im.group(2)
+
+    if "inviteeStatus" not in result:
+        inv = INVITEE_RE.search(raw_html)
+        if inv:
+            result["inviteeStatus"] = inv.group(1)
+
+    if "petId" not in result:
+        pm = PET_ID_RE.search(raw_html)
+        if pm:
+            result["petId"] = pm.group(1)
+
     return result
 
 
@@ -111,32 +159,40 @@ def _is_yandex_market_url(url: str) -> bool:
         return False
 
 
-async def check_yandex_gift_link(
+def _result_from_agent_payload(payload: dict[str, Any]) -> LinkCheckResult:
+    raw_status = str(payload.get("status") or "unknown")
+    try:
+        status = CheckStatus(raw_status)
+    except ValueError:
+        status = CheckStatus.UNKNOWN
+
+    detail = str(payload.get("detail") or "").strip()
+    agent_id = str(payload.get("agent_id") or "agent").strip()
+    elapsed_ms = payload.get("elapsed_ms")
+    suffix = f" [агент {agent_id}"
+    if isinstance(elapsed_ms, (int, float)) and elapsed_ms > 0:
+        suffix += f", {int(elapsed_ms)} мс"
+    suffix += "]"
+    detail = (detail + suffix).strip()
+
+    return LinkCheckResult(
+        status=status,
+        detail=detail,
+        final_url=str(payload.get("final_url") or ""),
+        detected_pet_id=str(payload.get("detected_pet_id") or ""),
+        invitee_status=str(payload.get("invitee_status") or ""),
+    )
+
+
+async def check_yandex_gift_link_direct(
     url: str,
     pet_name: str,
     cookie_header: str,
     pet_slug: str = "",
-    skip_slugs: set[str] | None = None,
     timeout_sec: int = 12,
 ) -> LinkCheckResult:
-    """Проверяет подарочную ссылку Яндекс Маркета через SSR HTTP GET с куками владельца.
-
-    1. Сразу отсеивает любые не-яндексовые ссылки как INVALID (даже без кук).
-    2. При редиректе не на `/pets` (например, битая `/cc/...` редиректит на главную `/`) — INVALID.
-    3. Читает официальный SSR JSON `data-zone-name="petResultPopup"`:
-       - `PET_INVITEE_STATUS_ALREADY_OWNED` + совпадение `petId` -> VALID
-       - `PET_INVITEE_STATUS_ALREADY_OWNED` + другой `petId` -> MISMATCH
-       - статус в INVALID_STATUSES или `/pets` без `petResultPopup` -> INVALID
-    4. При появлении SmartCaptcha или редиректа на passport -> CAPTCHA_OR_AUTH.
-    """
-    if not _is_yandex_market_url(url):
-        return LinkCheckResult(
-            status=CheckStatus.INVALID,
-            detail="Ссылка не ведёт на Яндекс Маркет (неверный домен).",
-            final_url=url,
-        )
-
-    cookie_header = cookie_header.strip()
+    """Прямая SSR-проверка ссылки с текущего хоста (без агента)."""
+    cookie_header = normalize_cookie_header(cookie_header)
     if not cookie_header:
         return LinkCheckResult(
             status=CheckStatus.SKIPPED,
@@ -144,10 +200,10 @@ async def check_yandex_gift_link(
             final_url=url,
         )
 
-    if skip_slugs and pet_slug in skip_slugs:
+    if not _is_yandex_market_url(url):
         return LinkCheckResult(
-            status=CheckStatus.SKIPPED,
-            detail=f"Проверка для «{pet_name}» пропущена (защита от случайного получения на проверочный аккаунт).",
+            status=CheckStatus.INVALID,
+            detail="Ссылка не ведёт на Яндекс Маркет (неверный домен).",
             final_url=url,
         )
 
@@ -172,14 +228,15 @@ async def check_yandex_gift_link(
                 norm_url = final_url.lower()
                 norm_text = _normalize(raw_html)
 
-                if any(m in norm_url or m in norm_text for m in CAPTCHA_MARKERS):
+                if any(m in norm_url for m in CAPTCHA_URL_MARKERS) or any(
+                    m in norm_text for m in CAPTCHA_TEXT_MARKERS
+                ):
                     return LinkCheckResult(
                         status=CheckStatus.CAPTCHA_OR_AUTH,
                         detail="Яндекс запросил SmartCaptcha или повторный вход (обновите куки в /admin).",
                         final_url=final_url,
                     )
 
-                # Если короткая ссылка /cc/... перекинула НЕ на /pets (например, на главную market.yandex.ru/)
                 parsed_final = urlparse(final_url)
                 if resp.status >= 400 or "/pets" not in (parsed_final.path or "").lower():
                     return LinkCheckResult(
@@ -192,7 +249,6 @@ async def check_yandex_gift_link(
                 invitee_status = str(popup.get("inviteeStatus") or "").upper()
                 detected_pet_id = str(popup.get("petId") or "")
 
-                # 1. Точное совпадение через официальный SSR JSON Маркета
                 if invitee_status == "PET_INVITEE_STATUS_ALREADY_OWNED":
                     if expected_pet_id and detected_pet_id and detected_pet_id != expected_pet_id:
                         return LinkCheckResult(
@@ -222,7 +278,6 @@ async def check_yandex_gift_link(
                         invitee_status=invitee_status,
                     )
 
-                # 2. Резервная проверка по тексту SSR HTML
                 if any(m in norm_text for m in INVALID_MARKERS):
                     return LinkCheckResult(
                         status=CheckStatus.INVALID,
@@ -250,14 +305,6 @@ async def check_yandex_gift_link(
                         invitee_status=invitee_status,
                     )
 
-                # Если открылась обычная страница /pets с коллекцией, но вообще без попапа подарка
-                if "wheel_pets_" in raw_html and "petresultpopup" not in norm_text:
-                    return LinkCheckResult(
-                        status=CheckStatus.INVALID,
-                        detail="Открылась страница /pets без окна подарка — ссылка недействительна или без pet_code.",
-                        final_url=final_url,
-                    )
-
                 return LinkCheckResult(
                     status=CheckStatus.UNKNOWN,
                     detail=(
@@ -274,3 +321,88 @@ async def check_yandex_gift_link(
             status=CheckStatus.UNKNOWN,
             detail=f"Сетевая ошибка при проверке ссылки: {exc}",
         )
+    except Exception as exc:  # noqa: BLE001 — агент не должен падать из-за парсинга
+        logger.exception("Unexpected Yandex check error: %s", exc)
+        return LinkCheckResult(
+            status=CheckStatus.UNKNOWN,
+            detail=f"Непредвиденная ошибка проверки: {exc}",
+        )
+
+
+async def check_yandex_gift_link(
+    url: str,
+    pet_name: str,
+    cookie_header: str,
+    pet_slug: str = "",
+    skip_slugs: set[str] | None = None,
+    timeout_sec: int = 12,
+    *,
+    mode: str = "direct",
+    db: "Database | None" = None,
+    wait_agent_sec: float = 15.0,
+) -> LinkCheckResult:
+    """Проверка подарочной ссылки.
+
+    mode="agent"  — задачу выполняет домашний агент с российским IP (рекомендуется);
+    mode="direct" — проверка этим же процессом (на Bothost почти всегда SmartCaptcha).
+
+    В режиме агента при офлайне/таймауте автоматически выполняется прямая проверка.
+    """
+    if not _is_yandex_market_url(url):
+        return LinkCheckResult(
+            status=CheckStatus.INVALID,
+            detail="Ссылка не ведёт на Яндекс Маркет (неверный домен).",
+            final_url=url,
+        )
+
+    if skip_slugs and pet_slug in skip_slugs:
+        return LinkCheckResult(
+            status=CheckStatus.SKIPPED,
+            detail=f"Проверка для «{pet_name}» пропущена (защита от случайного получения на проверочный аккаунт).",
+            final_url=url,
+        )
+
+    cookie_header = normalize_cookie_header(cookie_header)
+    use_agent = mode == "agent" and db is not None
+
+    if use_agent:
+        try:
+            agent = await db.get_agent_status()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Не удалось получить статус агента: %s", exc)
+            agent = {"online": False}
+
+        if agent.get("online"):
+            try:
+                task_id = await db.create_check_task(
+                    url=url,
+                    pet_slug=pet_slug,
+                    pet_name=pet_name,
+                    cookie=cookie_header,
+                    ttl_seconds=int(wait_agent_sec) + 30,
+                )
+                payload = await db.wait_check_result(task_id, timeout=wait_agent_sec)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Ошибка очереди агента: %s", exc)
+                payload = None
+
+            if payload:
+                return _result_from_agent_payload(payload)
+
+            logger.warning("Агент не вернул результат за %.0f c — прямая проверка", wait_agent_sec)
+            direct = await check_yandex_gift_link_direct(
+                url, pet_name, cookie_header, pet_slug, timeout_sec
+            )
+            direct.detail = (
+                f"Агент не ответил за {wait_agent_sec:.0f} с. " + direct.detail
+            ).strip()
+            return direct
+
+        # Агент офлайн — не ждём, проверяем напрямую (или пропускаем без кук).
+        direct = await check_yandex_gift_link_direct(
+            url, pet_name, cookie_header, pet_slug, timeout_sec
+        )
+        direct.detail = ("Агент офлайн — проверял сервер. " + direct.detail).strip()
+        return direct
+
+    return await check_yandex_gift_link_direct(url, pet_name, cookie_header, pet_slug, timeout_sec)

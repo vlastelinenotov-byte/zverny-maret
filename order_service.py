@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +15,19 @@ from platega import PlategaClient, PlategaError
 from yandex_checker import CheckStatus, check_yandex_gift_link
 
 logger = logging.getLogger(__name__)
+
+# Чтобы при офлайне агента не спамить админа одинаковыми предупреждениями.
+_LAST_CHECK_WARN: dict[str, float] = {}
+_CHECK_WARN_INTERVAL_SEC = 600
+
+
+def _should_warn_check(key: str) -> bool:
+    now = time.monotonic()
+    last = _LAST_CHECK_WARN.get(key, 0.0)
+    if now - last < _CHECK_WARN_INTERVAL_SEC:
+        return False
+    _LAST_CHECK_WARN[key] = now
+    return True
 
 
 @dataclass(slots=True)
@@ -143,6 +157,9 @@ async def start_cart_checkout(
 
     link_check_enabled = await db.get_bool_setting("link_check_enabled", default=True)
     link_check_strict = await db.get_bool_setting("link_check_strict", default=False)
+    link_check_mode = (await db.get_setting("link_check_mode", "agent")).strip().lower()
+    if link_check_mode not in {"agent", "direct"}:
+        link_check_mode = "direct"
     yandex_cookie = (await db.get_setting("yandex_cookie", "")).strip() or config.yandex_cookie
     skip_raw = await db.get_setting("skip_check_slugs", "dzenni,nudls")
     skip_slugs = {s.strip().lower() for s in skip_raw.split(",") if s.strip()}
@@ -171,8 +188,11 @@ async def start_cart_checkout(
                     cookie_header=yandex_cookie,
                     pet_slug=pet["slug"],
                     skip_slugs=skip_slugs,
+                    mode=link_check_mode,
+                    db=db,
+                    wait_agent_sec=float(config.agent_wait_seconds),
                 )
-                logger.info("Link #%s (%s) check -> %s: %s", candidate["id"], pet["slug"], res.status, res.detail)
+                logger.info("Link #%s (%s) check [%s] -> %s: %s", candidate["id"], pet["slug"], link_check_mode, res.status, res.detail)
 
                 if res.status == CheckStatus.VALID:
                     chosen_link = candidate
@@ -202,14 +222,22 @@ async def start_cart_checkout(
                     continue
 
                 # CAPTCHA_OR_AUTH или UNKNOWN
-                await notify_admins(
-                    bot,
-                    config,
-                    f"⚠️ <b>Проверка ссылки Яндекса не дала точного ответа</b>\n"
-                    f"Зверёк: <b>{html.escape(pet['name'])}</b>\n"
-                    f"Статус: <code>{res.status.value}</code>\n"
-                    f"Детали: {html.escape(res.detail)}",
-                )
+                if _should_warn_check(f"{res.status.value}:{link_check_mode}"):
+                    source = "агент на ПК" if link_check_mode == "agent" else "сервер Bothost"
+                    hint = (
+                        "\n💡 Проверьте, что домашний агент запущен (🟢 в /admin → Настройки)."
+                        if link_check_mode == "agent"
+                        else ""
+                    )
+                    await notify_admins(
+                        bot,
+                        config,
+                        f"⚠️ <b>Проверка ссылки Яндекса не дала точного ответа</b>\n"
+                        f"Зверёк: <b>{html.escape(pet['name'])}</b>\n"
+                        f"Режим: <code>{html.escape(source)}</code>\n"
+                        f"Статус: <code>{res.status.value}</code>\n"
+                        f"Детали: {html.escape(res.detail)}{hint}",
+                    )
                 if link_check_strict:
                     await db.release_link(candidate["id"])
                     await _release_all(db, reserved_items)

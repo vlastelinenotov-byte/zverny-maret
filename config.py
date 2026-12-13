@@ -71,6 +71,11 @@ class Config:
     )
     reservation_minutes: int = field(default_factory=lambda: int(os.getenv("RESERVATION_MINUTES", "15")))
     yandex_cookie: str = field(default_factory=lambda: os.getenv("YANDEX_COOKIE", "").strip())
+    # Домашний агент проверки ссылок (российский IP + куки Яндекса).
+    agent_token: str = field(default_factory=lambda: os.getenv("AGENT_TOKEN", "").strip())
+    agent_wait_seconds: int = field(
+        default_factory=lambda: max(3, min(int(os.getenv("AGENT_WAIT_SECONDS", "15")), 40))
+    )
 
     data_dir: Path = field(default_factory=_resolve_data_dir)
     media_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent / "media")
