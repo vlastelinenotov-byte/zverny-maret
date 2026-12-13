@@ -141,9 +141,6 @@ async def start_cart_checkout(
             ).replace(",", " "),
         )
 
-    if not platega.is_configured:
-        return CheckoutResult(ok=True, mode="demo", total_amount=total_amount, summary=summary)
-
     link_check_enabled = await db.get_bool_setting("link_check_enabled", default=True)
     link_check_strict = await db.get_bool_setting("link_check_strict", default=False)
     yandex_cookie = (await db.get_setting("yandex_cookie", "")).strip() or config.yandex_cookie
@@ -164,7 +161,7 @@ async def start_cart_checkout(
                 if not candidate:
                     break
 
-                if not link_check_enabled or not yandex_cookie:
+                if not link_check_enabled:
                     chosen_link = candidate
                     break
 
@@ -242,6 +239,17 @@ async def start_cart_checkout(
                     "price": int(pet["price"]),
                 }
             )
+
+    # В демо-режиме (пока нет ключей Platega) ссылки уже проверены на валидность — снимаем временную бронь и отдаём demo
+    if not platega.is_configured:
+        await _release_all(db, reserved_items)
+        return CheckoutResult(
+            ok=True,
+            mode="demo",
+            total_amount=total_amount,
+            summary=summary,
+            verified_live=any_verified,
+        )
 
     order_uuid = str(uuid.uuid4())
     bot_me = await bot.get_me()

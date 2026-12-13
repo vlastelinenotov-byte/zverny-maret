@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -18,7 +19,7 @@ logger = logging.getLogger(__name__)
 class CheckStatus(str, Enum):
     VALID = "valid"                  # Подтверждено: PET_INVITEE_STATUS_ALREADY_OWNED (+ совпал зверёк)
     MISMATCH = "mismatch"            # Ссылка живая, но в ней ДРУГОЙ зверёк!
-    INVALID = "invalid"              # Ссылка уже активирована / истекла / недействительна
+    INVALID = "invalid"              # Ссылка не от Маркета / уже активирована / истекла / недействительна
     CAPTCHA_OR_AUTH = "captcha_auth" # Требуется капча или обновление кук Яндекса
     SKIPPED = "skipped"              # Проверка выключена, куки не заданы или зверёк в списке исключений
     UNKNOWN = "unknown"              # Не удалось однозначно распознать ответ
@@ -62,14 +63,14 @@ CAPTCHA_MARKERS = (
     "passport.yandex.ru/auth",
 )
 
-# Ищем JSON внутри data-zone-data у petResultPopup (отдаётся напрямую в SSR HTML без JS!)
+ALLOWED_HOSTS = ("market.yandex.ru", "m.market.yandex.ru", "ya.cc", "yandex.ru")
+
 POPUP_RE = re.compile(
     r'data-zone-name=["\']petResultPopup["\'][^>]*data-zone-data=["\']([^"\']+)["\']'
     r'|data-zone-data=["\']([^"\']+)["\'][^>]*data-zone-name=["\']petResultPopup["\']',
     re.IGNORECASE,
 )
 
-# Резервный поиск inviteeStatus в сыром HTML/JSON
 INVITEE_RE = re.compile(r'inviteeStatus(?:&quot;|")?\s*:\s*(?:&quot;|")([A-Z0-9_]+)(?:&quot;|")')
 PET_ID_RE = re.compile(r'petId(?:&quot;|")?\s*:\s*(?:&quot;|")(wheel_pets_[a-z0-9_]+)(?:&quot;|")')
 
@@ -99,6 +100,17 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text.lower()).strip()
 
 
+def _is_yandex_market_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url.strip())
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme in ("http", "https") and any(
+            host == h or host.endswith("." + h) for h in ALLOWED_HOSTS
+        )
+    except Exception:
+        return False
+
+
 async def check_yandex_gift_link(
     url: str,
     pet_name: str,
@@ -107,28 +119,36 @@ async def check_yandex_gift_link(
     skip_slugs: set[str] | None = None,
     timeout_sec: int = 12,
 ) -> LinkCheckResult:
-    """Проверяет подарочную ссылку Яндекс Маркета через лёгкий SSR HTTP GET с куками владельца.
+    """Проверяет подарочную ссылку Яндекс Маркета через SSR HTTP GET с куками владельца.
 
-    Как выяснили на реальной ссылке market.yandex.ru/cc/...:
-    Сервер Яндекса отдаёт статус прямо в SSR HTML без JS в атрибуте:
-      data-zone-name="petResultPopup"
-      data-zone-data='{"kind":"pet","accessDenied":false,"inviteeStatus":"PET_INVITEE_STATUS_ALREADY_OWNED","petId":"wheel_pets_..."}'
-    и заголовком «<Имя зверька> у вас уже есть».
-
-    ВАЖНО: для зверьков, которых НЕТ на проверочном аккаунте (по умолчанию Дзенни и Нудлс),
-    проверка пропускается через skip_slugs, чтобы случайно не забрать дорогого зверька на свой аккаунт!
+    1. Сразу отсеивает любые не-яндексовые ссылки как INVALID (даже без кук).
+    2. При редиректе не на `/pets` (например, битая `/cc/...` редиректит на главную `/`) — INVALID.
+    3. Читает официальный SSR JSON `data-zone-name="petResultPopup"`:
+       - `PET_INVITEE_STATUS_ALREADY_OWNED` + совпадение `petId` -> VALID
+       - `PET_INVITEE_STATUS_ALREADY_OWNED` + другой `petId` -> MISMATCH
+       - статус в INVALID_STATUSES или `/pets` без `petResultPopup` -> INVALID
+    4. При появлении SmartCaptcha или редиректа на passport -> CAPTCHA_OR_AUTH.
     """
+    if not _is_yandex_market_url(url):
+        return LinkCheckResult(
+            status=CheckStatus.INVALID,
+            detail="Ссылка не ведёт на Яндекс Маркет (неверный домен).",
+            final_url=url,
+        )
+
     cookie_header = cookie_header.strip()
     if not cookie_header:
         return LinkCheckResult(
             status=CheckStatus.SKIPPED,
-            detail="Куки Яндекс Маркета не заданы — проверка пропущена.",
+            detail="Куки Яндекс Маркета не заданы — онлайн-проверка пропущена.",
+            final_url=url,
         )
 
     if skip_slugs and pet_slug in skip_slugs:
         return LinkCheckResult(
             status=CheckStatus.SKIPPED,
             detail=f"Проверка для «{pet_name}» пропущена (защита от случайного получения на проверочный аккаунт).",
+            final_url=url,
         )
 
     headers = {
@@ -156,6 +176,15 @@ async def check_yandex_gift_link(
                     return LinkCheckResult(
                         status=CheckStatus.CAPTCHA_OR_AUTH,
                         detail="Яндекс запросил SmartCaptcha или повторный вход (обновите куки в /admin).",
+                        final_url=final_url,
+                    )
+
+                # Если короткая ссылка /cc/... перекинула НЕ на /pets (например, на главную market.yandex.ru/)
+                parsed_final = urlparse(final_url)
+                if resp.status >= 400 or "/pets" not in (parsed_final.path or "").lower():
+                    return LinkCheckResult(
+                        status=CheckStatus.INVALID,
+                        detail=f"Ссылка не ведёт на страницу зверька (HTTP {resp.status}, путь: {parsed_final.path or '/'}).",
                         final_url=final_url,
                     )
 
@@ -194,7 +223,7 @@ async def check_yandex_gift_link(
                     )
 
                 # 2. Резервная проверка по тексту SSR HTML
-                if resp.status == 404 or any(m in norm_text for m in INVALID_MARKERS):
+                if any(m in norm_text for m in INVALID_MARKERS):
                     return LinkCheckResult(
                         status=CheckStatus.INVALID,
                         detail="Подарочная ссылка уже активирована или недействительна.",
@@ -204,13 +233,29 @@ async def check_yandex_gift_link(
                     )
 
                 pet_lower = pet_name.lower().strip()
-                if f"{pet_lower} у вас уже есть" in norm_text or "у вас уже есть" in norm_text:
+                if f"{pet_lower} у вас уже есть" in norm_text:
                     return LinkCheckResult(
                         status=CheckStatus.VALID,
                         detail=f"Подтверждено по тексту SSR: «{pet_name} у вас уже есть».",
                         final_url=final_url,
                         detected_pet_id=detected_pet_id,
                         invitee_status=invitee_status,
+                    )
+                if "у вас уже есть" in norm_text:
+                    return LinkCheckResult(
+                        status=CheckStatus.MISMATCH,
+                        detail=f"В ссылке другой зверёк — не совпадает с «{pet_name}»!",
+                        final_url=final_url,
+                        detected_pet_id=detected_pet_id,
+                        invitee_status=invitee_status,
+                    )
+
+                # Если открылась обычная страница /pets с коллекцией, но вообще без попапа подарка
+                if "wheel_pets_" in raw_html and "petresultpopup" not in norm_text:
+                    return LinkCheckResult(
+                        status=CheckStatus.INVALID,
+                        detail="Открылась страница /pets без окна подарка — ссылка недействительна или без pet_code.",
+                        final_url=final_url,
                     )
 
                 return LinkCheckResult(
