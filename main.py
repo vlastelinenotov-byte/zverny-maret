@@ -8,6 +8,14 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllChatAdministrators,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+)
 from aiohttp import web
 
 from config import Config
@@ -120,6 +128,29 @@ async def main() -> None:
     )
     try:
         await bot.delete_webhook(drop_pending_updates=True)
+        try:
+            # Убираем команды бота из групповых чатов, оставляем только в личке
+            await bot.delete_my_commands(scope=BotCommandScopeDefault())
+            await bot.delete_my_commands(scope=BotCommandScopeAllGroupChats())
+            await bot.delete_my_commands(scope=BotCommandScopeAllChatAdministrators())
+            await bot.set_my_commands(
+                [BotCommand(command="start", description="Открыть магазин")],
+                scope=BotCommandScopeAllPrivateChats(),
+            )
+            for admin_id in config.admin_ids:
+                try:
+                    await bot.set_my_commands(
+                        [
+                            BotCommand(command="start", description="Открыть магазин"),
+                            BotCommand(command="admin", description="Админ-панель"),
+                            BotCommand(command="myid", description="Мой Telegram ID"),
+                        ],
+                        scope=BotCommandScopeChat(chat_id=admin_id),
+                    )
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.warning("Failed to configure bot commands scope: %s", exc)
         await dp.start_polling(bot)
     finally:
         stop_event.set()

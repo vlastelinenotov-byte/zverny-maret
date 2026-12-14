@@ -178,7 +178,7 @@ class Database:
             "support_contact": "@zverysupport",
             "webapp_url": "",
             "privacy_url": "https://telegra.ph/Politika-konfidencialnosti--ZVERINYJ-MARKET-12-13-2",
-            "terms_url": "https://telegra.ph/Polzovatelskoe-soglashenie--ZVERINYJ-MARKET-12-13-2",
+            "terms_url": "https://telegra.ph/Polzovatelskoe-soglashenie--ZVERINYJ-MARKET-12-14",
         }
         for key, value in default_settings.items():
             await self.conn.execute(
