@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from aiogram import F, Router
+from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -16,6 +17,9 @@ from db import Database
 from yandex_checker import CheckStatus, check_yandex_gift_link
 
 router = Router(name="admin")
+# Админка работает ТОЛЬКО в личных сообщениях
+router.message.filter(F.chat.type == ChatType.PRIVATE)
+router.callback_query.filter(F.message.chat.type == ChatType.PRIVATE)
 
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
