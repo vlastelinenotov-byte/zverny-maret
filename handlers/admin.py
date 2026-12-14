@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from aiogram import F, Router
+from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -16,6 +17,9 @@ from db import Database
 from yandex_checker import CheckStatus, check_yandex_gift_link
 
 router = Router(name="admin")
+# Админка работает ТОЛЬКО в личных сообщениях
+router.message.filter(F.chat.type == ChatType.PRIVATE)
+router.callback_query.filter(F.message.chat.type == ChatType.PRIVATE)
 
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
@@ -288,8 +292,12 @@ async def cb_test_first_link(callback: CallbackQuery, db: Database, config: Conf
         await callback.answer("Нет доступных ссылок", show_alert=True)
         return
 
+    mode = (await db.get_setting("link_check_mode", "agent")).strip().lower()
+    if mode not in {"agent", "direct"}:
+        mode = "direct"
+
     cookie = (await db.get_setting("yandex_cookie", "")).strip() or config.yandex_cookie
-    if not cookie:
+    if not cookie and mode == "direct":
         await callback.answer("Сначала добавьте Yandex Cookie в Настройках!", show_alert=True)
         return
 
@@ -299,10 +307,14 @@ async def cb_test_first_link(callback: CallbackQuery, db: Database, config: Conf
         pet_name=pet["name"],
         cookie_header=cookie,
         pet_slug=pet["slug"],
+        mode=mode,
+        db=db,
+        wait_agent_sec=float(config.agent_wait_seconds),
     )
     if callback.message:
         await callback.message.answer(
             f"🔍 <b>Результат проверки ссылки #{links[0]['id']} ({html.escape(pet['name'])})</b>\n"
+            f"Режим: <code>{'агент на ПК' if mode == 'agent' else 'сервер'}</code>\n"
             f"Статус: <code>{res.status.value}</code>\n"
             f"Маркет статус: <code>{res.invitee_status or '-'}</code> | petId: <code>{res.detected_pet_id or '-'}</code>\n"
             f"Детали: {html.escape(res.detail)}\n"
@@ -516,15 +528,39 @@ async def _render_settings(db: Database, config: Config) -> tuple[str, InlineKey
     sub_check = await db.get_bool_setting("sub_check_enabled", default=True)
     link_check = await db.get_bool_setting("link_check_enabled", default=True)
     strict_check = await db.get_bool_setting("link_check_strict", default=False)
+    mode = (await db.get_setting("link_check_mode", "agent")).strip().lower()
+    if mode not in {"agent", "direct"}:
+        mode = "direct"
+    agent = await db.get_agent_status()
     cookie = (await db.get_setting("yandex_cookie", "")).strip() or config.yandex_cookie
     support = (await db.get_setting("support_contact", "")).strip() or config.support_contact
     webapp_url = (await db.get_setting("webapp_url", "")).strip() or config.webapp_url
+
+    if agent.get("online"):
+        sec_ago = int(agent.get("seconds_ago") or 0)
+        agent_line = (
+            f"🟢 онлайн ({sec_ago} с назад) | проверок: {agent.get('checks', 0)}, "
+            f"капч: {agent.get('captcha', 0)}"
+        )
+    elif agent.get("agent_id"):
+        sec_ago = int(agent.get("seconds_ago") or 0)
+        if sec_ago >= 3600:
+            human = f"{sec_ago // 3600} ч"
+        elif sec_ago >= 60:
+            human = f"{sec_ago // 60} мин"
+        else:
+            human = f"{sec_ago} с"
+        agent_line = f"🔴 офлайн ({human} назад, {html.escape(str(agent.get('hostname') or agent.get('agent_id')))} )"
+    else:
+        agent_line = "⚪ ещё не подключался"
 
     text = (
         "⚙️ <b>Настройки бота</b>\n\n"
         f"• Кодовое слово «Platega test»: <b>{'ВКЛ ✅' if test_mode else 'ВЫКЛ'}</b>\n"
         f"• Проверка подписки на канал/чат: <b>{'ВКЛ ✅' if sub_check else 'ВЫКЛ'}</b>\n"
         f"• Пред-проверка ссылок Яндекса: <b>{'ВКЛ ✅' if link_check else 'ВЫКЛ'}</b>\n"
+        f"• Способ проверки: <b>{'🛰 домашний агент (RU IP)' if mode == 'agent' else '🌐 прямо с сервера'}</b>\n"
+        f"• Агент: <b>{agent_line}</b>\n"
         f"• Строгий режим проверки (блок при капче): <b>{'ВКЛ' if strict_check else 'ВЫКЛ (мягкий)'}</b>\n"
         f"• Yandex Cookie: <b>{'заданы ✅' if cookie else 'не заданы ❌'}</b>\n"
         f"• Mini App URL: <b>{html.escape(webapp_url) if webapp_url else 'не задан'}</b>\n"
@@ -551,6 +587,13 @@ async def _render_settings(db: Database, config: Config) -> tuple[str, InlineKey
                     callback_data="adm:tog:link_check_enabled",
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    text=f"🛰 Способ: {'агент' if mode == 'agent' else 'сервер'} (нажмите, чтобы сменить)",
+                    callback_data="adm:checkmode",
+                )
+            ],
+            [InlineKeyboardButton(text="🔑 Токен и настройка агента", callback_data="adm:agent_token")],
             [
                 InlineKeyboardButton(
                     text=f"🛡 Строгий режим проверки: {'ВКЛ' if strict_check else 'ВЫКЛ'}",
@@ -596,6 +639,49 @@ async def cb_toggle_setting(callback: CallbackQuery, db: Database, config: Confi
     if callback.message:
         await callback.message.edit_text(text, reply_markup=kb)
     await callback.answer("Обновлено!")
+
+
+@router.callback_query(F.data == "adm:checkmode")
+async def cb_check_mode(callback: CallbackQuery, db: Database, config: Config) -> None:
+    if not is_admin(callback.from_user.id if callback.from_user else None, config):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    cur = (await db.get_setting("link_check_mode", "agent")).strip().lower()
+    new_mode = "direct" if cur == "agent" else "agent"
+    await db.set_setting("link_check_mode", new_mode)
+    text, kb = await _render_settings(db, config)
+    if callback.message:
+        await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer(
+        "Теперь проверка идёт через домашний агент" if new_mode == "agent" else "Проверка снова на сервере"
+    )
+
+
+@router.callback_query(F.data == "adm:agent_token")
+async def cb_agent_token(callback: CallbackQuery, db: Database, config: Config) -> None:
+    if not is_admin(callback.from_user.id if callback.from_user else None, config):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    token = config.agent_token or (await db.get_setting("agent_token", "")).strip()
+    if not token:
+        await callback.answer("Токен не задан — перезапустите бота", show_alert=True)
+        return
+    webapp_url = (await db.get_setting("webapp_url", "")).strip() or config.webapp_url
+    server_url = webapp_url.rstrip("/") or "https://zverinymarket.bothost.tech"
+    if callback.message:
+        await callback.message.answer(
+            "🔑 <b>Подключение домашнего агента</b>\n\n"
+            "Агент запускается на вашем ПК (российский IP + куки Яндекса) и сам забирает задания с сервера. "
+            "Проброс портов не нужен.\n\n"
+            f"<b>URL сервера:</b> <code>{html.escape(server_url)}</code>\n"
+            f"<b>Токен:</b> <code>{html.escape(token)}</code>\n\n"
+            "1. На ПК откройте папку <code>C:\\Users\\assix\\Desktop\\ЯМ\\agent</code>\n"
+            "2. Скопируйте <code>config.example.json</code> в <code>config.json</code> и вставьте URL и токен.\n"
+            "3. Дважды щёлкните <code>start-agent.cmd</code> — откроется окно с логами.\n"
+            "4. Вернитесь в «⚙️ Настройки» — статус агента станет 🟢 онлайн.\n\n"
+            "<i>Куки по-прежнему задаются кнопкой «🍪 Задать Yandex Cookie» и передаются агенту автоматически.</i>"
+        )
+    await callback.answer()
 
 
 @router.callback_query(F.data == "adm:set_webapp")

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from aiogram import Bot, F, Router
+from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
@@ -28,6 +29,9 @@ from platega import PlategaClient, PlategaError, generate_qr_png
 
 logger = logging.getLogger(__name__)
 router = Router(name="user")
+# Бот отвечает ТОЛЬКО в личных сообщениях — никогда не спамит и не вешает кнопки в групповых чатах!
+router.message.filter(F.chat.type == ChatType.PRIVATE)
+router.callback_query.filter(F.message.chat.type == ChatType.PRIVATE)
 
 BTN_BUY = "🐾 Купить зверушку"
 BTN_PRICE = "📋 Прайс-лист"
